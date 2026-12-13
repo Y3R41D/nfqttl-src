@@ -414,7 +414,13 @@ static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
                 } else if(globalArgs.index){
 			if(ntohs(ph->hw_protocol) == 0x0800){
 				struct iphdr *iphdr = (struct iphdr *) newdata;
-				if(iin){
+				/* Defensive: never rewrite a packet we only have part of.
+				 * tot_len is what the packet claims to be, len is what the
+				 * kernel actually handed us. Re-injecting a truncated
+				 * packet is what kills this kernel. */
+				if(len < (int)sizeof(struct iphdr) || ntohs(iphdr->tot_len) > len){
+					ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
+				}else if(iin){
 					if (iin == globalArgs.index){
 						if(iphdr->ttl == 1 && globalArgs.ttl == globalArgs.ttlwan){
 		    					iphdr->ttl = globalArgs.ttl;
@@ -445,9 +451,29 @@ static int cb(struct nfq_q_handle *qh, struct nfgenmsg *nfmsg,
 				}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
 			}else if(ntohs(ph->hw_protocol) == 0x86dd){
 				struct ip6_hdr *ip6hdr = (struct ip6_hdr *) newdata;
-				if(iout == globalArgs.index && ip6hdr->ip6_hops != globalArgs.ttl){
-					ret = nfq_set_verdict(qh, id, NF_DROP, 0, NULL);
-				}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, len, newdata);
+				/* IPv6 has no header checksum, so the hop limit can be
+				 * rewritten in place. Dropping outgoing v6 (what v2.8
+				 * did) leaves every client without internet on v6-only
+				 * carriers. Mirror the IPv4 logic instead. */
+				if(len < (int)sizeof(struct ip6_hdr) ||
+				   (ip6hdr->ip6_plen && ntohs(ip6hdr->ip6_plen) + (int)sizeof(struct ip6_hdr) > len)){
+					ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
+				}else if(iin){
+					if(iin == globalArgs.index){
+						if(ip6hdr->ip6_hops == 1 && globalArgs.ttl == globalArgs.ttlwan){
+							ip6hdr->ip6_hops = globalArgs.ttl;
+							ret = nfq_set_verdict(qh, id, NF_ACCEPT, len, newdata);
+						}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
+					}else if(ip6hdr->ip6_hops == globalArgs.ttlwan || ip6hdr->ip6_hops == 128){
+						ip6hdr->ip6_hops = globalArgs.ttl == globalArgs.ttllan ? 66 : globalArgs.ttllan;
+						ret = nfq_set_verdict(qh, id, NF_ACCEPT, len, newdata);
+					}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
+				}else if(iout == globalArgs.index){
+					if(ip6hdr->ip6_hops == globalArgs.ttlwan){
+						ip6hdr->ip6_hops = globalArgs.ttl;
+						ret = nfq_set_verdict(qh, id, NF_ACCEPT, len, newdata);
+					}else ret = nfq_set_verdict2(qh, id, NF_ACCEPT, mark, 0, NULL);
+				}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
 			}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
 		}else ret = nfq_set_verdict(qh, id, NF_ACCEPT, 0, NULL);
 	}
@@ -746,6 +772,10 @@ int main(int argc, char **argv)
 		exit(1);
 	}
 
+	/* Copy the whole packet (0xffff). A shorter range truncates large
+	 * GSO skbs, and re-injecting a truncated copy made the kernel die in
+	 * the same skb path as the original panic on this device. The extra
+	 * copy cost is not worth the risk until the GSO path is understood. */
 	printf("setting copy_packet mode\n");
 	if (nfq_set_mode(qh, NFQNL_COPY_PACKET, 0xffff) < 0) {
 		fprintf(stderr, "can't set packet_copy mode\n");
@@ -755,6 +785,11 @@ int main(int argc, char **argv)
 	/* Fail-open: if the handler is gone or the queue overflows, accept the
 	 * packets instead of black-holing the whole network. */
 	nfq_set_queue_maxlen(qh, 1024);
+	/* NFQA_CFG_F_GSO is deliberately NOT set: it hands unsegmented GSO
+	 * skbs to userspace, and a verdict that replaces the payload of such
+	 * an skb goes through the same skb_cow/pskb_expand_head path that
+	 * panicked this kernel. Segmenting in the kernel is cheaper than a
+	 * reboot. */
 	if (nfq_set_queue_flags(qh, NFQA_CFG_F_FAIL_OPEN, NFQA_CFG_F_FAIL_OPEN) < 0)
 		printf("warning: could not enable queue fail-open\n");
 	if(globalArgs.uid){
